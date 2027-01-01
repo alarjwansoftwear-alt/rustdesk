@@ -720,12 +720,16 @@ class _RawTouchGestureDetectorRegionState
       }),
       LongPressGestureRecognizer:
           GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
-              () => LongPressGestureRecognizer(), (instance) {
+              () => LongPressGestureRecognizer(
+                  duration: const Duration(milliseconds: 400)),
+              (instance) {
         // Custom v4: hold still ~400ms = right click (was the 500ms
         // default). Moving beyond the built-in slop before the timer
         // fires cancels the long-press and the drag takes over.
-        // (Flutter 3.24: the property is `deadline`, not `duration`.)
-        instance.deadline = const Duration(milliseconds: 400);
+        // (Flutter 3.24.5: the timeout is a CONSTRUCTOR argument
+        // `duration:` — there is no settable `duration` or `deadline`
+        // property on the recognizer instance; both setters fail to
+        // compile, so the 400ms must be passed here.)
         instance
           ..onLongPressDown = onLongPressDown
           ..onLongPressUp = onLongPressUp

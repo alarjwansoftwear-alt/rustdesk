@@ -185,6 +185,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   Future<void> dispose() async {
+    // Custom v4: a stale keyboard-open flag must not leak into the next
+    // session (a long-press there would wrongly never right-click).
+    v3KeyboardOpen = false;
     HardwareKeyboard.instance.removeHandler(_handleLocalKeyEvent);
     WidgetsBinding.instance.removeObserver(this);
     // Close the session up-front. `gFFI.close()` below only calls `sessionClose`
@@ -444,6 +447,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     // the local soft keyboard. The client cannot detect a dialog box,
     // so the button itself is the trigger.
     if (gFFI.ffiModel.touchMode) {
+      // Custom v4: toggle keyboard-open mode. While the flag is on, the
+      // remote on-screen keyboard is open and taps are its keystrokes,
+      // so a long-press must never fire a right-click. Win+Ctrl+O is a
+      // toggle on Windows, so the second press closes the keyboard too.
+      v3KeyboardOpen = !v3KeyboardOpen;
       _openWindowsOnScreenKeyboard();
       return;
     }

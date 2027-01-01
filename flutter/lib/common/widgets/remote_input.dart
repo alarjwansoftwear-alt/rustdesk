@@ -51,6 +51,12 @@ class RawKeyFocusScope extends StatelessWidget {
   }
 }
 
+// Custom v4: keyboard-open mode. Toggled by the keyboard button in
+// RemotePage.openKeyboard (remote_page.dart); while on, taps are
+// keystrokes on the remote Windows on-screen keyboard, so a long-press
+// must never fire a right-click. Top-level (like isSpecialHoldDragActive)
+// because the button lives in another file.
+bool v3KeyboardOpen = false;
 // For virtual mouse when using the mouse mode on mobile.
 // Special hold-drag mode: one finger holds a button (left/right button), another finger pans.
 // This flag is to override the scale gesture to a pan gesture.
@@ -76,13 +82,16 @@ class RawTouchGestureDetectorRegion extends StatefulWidget {
       _RawTouchGestureDetectorRegionState();
 }
 
-/// touchMode only (Custom v3: no cursor at all, taps/drags map directly):
-///   Tap -> left click (sent by onTap, after the double-tap window)
-///   DoubleTap -> right click, except in the top strip -> double left click
+/// touchMode only (Custom v4: no cursor at all, taps/drags map directly):
+///   Tap -> left click, immediately (onTap, at pointer-up; no double-tap
+///     recognizer in touch mode any more, so no ~300ms window)
+///   DoubleTap -> not recognized in touch mode: two fast left clicks
+///     (on the top strip that is a double-click = maximize/restore)
+///   LongPress (hold still ~400ms) -> right click, except in the top
+///     strip (window drag) and while the keyboard is open (keystrokes)
 ///   OneFingerPan -> scroll (drag deltas as wheel notches, flick = fast scroll)
 ///   LongPress+drag -> scroll, except from the top strip -> left drag
 ///   TwoFingerDrag (scale ~ 1) -> left drag; pinch still zooms the canvas
-///   onDoubleTapDown -> move to (position sync only, no visible cursor)
 ///   onLongPressDown => cache position only
 ///
 /// mouseMode only:
@@ -108,8 +117,10 @@ class _RawTouchGestureDetectorRegionState
   // The "title bar" is the top 32 remote pixels of the screen.
   static const double _v3TopStripRemotePx = 32;
   // One wheel notch per this many pixels of one-finger drag (tunable).
-  static const double _v3ScrollPxPerNotch = 20;
-  // Position of the last single tap, for the deferred left click in onTap.
+  // Custom v4: 10px (was 20px in v3) — scrolling is 2x faster, gestures
+  // unchanged.
+  static const double _v3ScrollPxPerNotch = 10;
+  // Position of the last single tap, for the left click in onTap.
   Offset? _v3TapPosition;
   // Accumulated drag distance (px) not yet sent as wheel notches.
   double _v3ScrollIntegral = 0;
@@ -118,6 +129,9 @@ class _RawTouchGestureDetectorRegionState
   bool _v3LongPressActive = false;
   bool _v3LongPressInTopStrip = false;
   bool _v3TitleDragActive = false;
+  // Custom v4: a right click was already sent for this long-press; a
+  // following drag must not scroll behind the open context menu.
+  bool _v3LongPressRightClickSent = false;
   // Last total offset of the long-press drag, for incremental deltas
   // (LongPressMoveUpdateDetails has offsetFromOrigin, not delta).
   Offset _v3LongPressLastOffset = Offset.zero;
@@ -177,7 +191,7 @@ class _RawTouchGestureDetectorRegionState
     if (handleTouch) {
       _lastPosOfDoubleTapDown = d.localPosition;
       // Desktop or mobile "Touch mode"
-      // Custom v3: position for the deferred left click in onTap.
+      // Custom v4: position for the left click in onTap (immediate now).
       _v3TapPosition = d.localPosition;
     } else {
       _lastTapDownPositionForMouseMode = d.localPosition;
@@ -193,9 +207,9 @@ class _RawTouchGestureDetectorRegionState
       return;
     }
     if (handleTouch) {
-      // Custom v3: sync the remote cursor position only. The click itself
-      // is sent by onTap, after the double-tap window, so a double-tap
-      // does not also produce a left click. No visible cursor is drawn
+      // Custom v4: sync the remote cursor position only. The click itself
+      // is sent by onTap, immediately at pointer-up (no double-tap
+      // recognizer in touch mode any more). No visible cursor is drawn
       // in touch mode (FloatingMouse/CursorPaint are hidden).
       if (!_touchModePanStarted) {
         await ffi.cursorModel.move(d.localPosition.dx, d.localPosition.dy);
@@ -213,9 +227,10 @@ class _RawTouchGestureDetectorRegionState
       return;
     }
     if (handleTouch) {
-      // Custom v3: single tap = left click. onTap fires after the
-      // double-tap window, so a double-tap reaches onDoubleTap instead
-      // (right click) and never produces this left click.
+      // Custom v4: single tap = left click, immediately. There is no
+      // double-tap recognizer in touch mode any more (see makeGestures),
+      // so onTap fires at pointer-up with no double-tap window: a
+      // double-tap is just two fast left clicks.
       final pos = _v3TapPosition;
       _v3TapPosition = null;
       if (pos != null && !_touchModePanStarted) {
@@ -303,6 +318,7 @@ class _RawTouchGestureDetectorRegionState
       _v3LongPressActive = true;
       _v3LongPressInTopStrip = _isInTopStrip(d.localPosition);
       _v3TitleDragActive = false;
+      _v3LongPressRightClickSent = false;
       _v3LongPressScrollIntegral = 0;
       _v3LongPressLastOffset = Offset.zero;
       if (ffiModel.isPeerMobile) {
@@ -328,6 +344,7 @@ class _RawTouchGestureDetectorRegionState
         await inputModel.tapUp(MouseButtons.left);
       }
       _v3LongPressActive = false;
+      _v3LongPressRightClickSent = false;
     }
   }
 
@@ -338,9 +355,21 @@ class _RawTouchGestureDetectorRegionState
     }
     if (!ffi.ffiModel.isPeerMobile) {
       if (handleTouch) {
-        // Custom v3: a plain long-press does nothing in touch mode.
-        // Long-press + drag scrolls (or drags the window from the title
-        // bar); the right click is the double-tap now.
+        // Custom v4: hold still (~400ms) = right click. Never on the
+        // title bar (top strip = window drag) and never while the
+        // keyboard is open (taps are keystrokes there). A hold that
+        // started outside the remote rect never armed the gesture.
+        if (!_v3LongPressActive ||
+            _v3LongPressInTopStrip ||
+            v3KeyboardOpen) {
+          return;
+        }
+        final pos = _cacheLongPressPosition;
+        final isMoved = await ffi.cursorModel.move(pos.dx, pos.dy);
+        if (isMoved) {
+          _v3LongPressRightClickSent = true;
+          await inputModel.tap(MouseButtons.right);
+        }
         return;
       } else {
         if (shouldBlockMouseModeEvent()) {
@@ -366,6 +395,11 @@ class _RawTouchGestureDetectorRegionState
         return;
       }
       if (!ffi.cursorModel.isInRemoteRect(d.localPosition)) {
+        return;
+      }
+      // Custom v4: after a right click fired for this hold, a following
+      // drag must not scroll behind the open context menu.
+      if (_v3LongPressRightClickSent) {
         return;
       }
       // LongPressMoveUpdateDetails has no delta; derive the incremental
@@ -674,7 +708,7 @@ class _RawTouchGestureDetectorRegionState
         };
 
   makeGestures(BuildContext context) {
-    return <Type, GestureRecognizerFactory>{
+    final gestures = <Type, GestureRecognizerFactory>{
       // Official
       TapGestureRecognizer:
           GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
@@ -684,16 +718,13 @@ class _RawTouchGestureDetectorRegionState
           ..onTapUp = onTapUp
           ..onTap = onTap;
       }),
-      DoubleTapGestureRecognizer:
-          GestureRecognizerFactoryWithHandlers<DoubleTapGestureRecognizer>(
-              () => DoubleTapGestureRecognizer(), (instance) {
-        instance
-          ..onDoubleTapDown = onDoubleTapDown
-          ..onDoubleTap = onDoubleTap;
-      }),
       LongPressGestureRecognizer:
           GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
               () => LongPressGestureRecognizer(), (instance) {
+        // Custom v4: hold still ~400ms = right click (was the 500ms
+        // default). Moving beyond the built-in slop before the timer
+        // fires cancels the long-press and the drag takes over.
+        instance.duration = const Duration(milliseconds: 400);
         instance
           ..onLongPressDown = onLongPressDown
           ..onLongPressUp = onLongPressUp
@@ -731,6 +762,20 @@ class _RawTouchGestureDetectorRegionState
           ..onThreeFingerVerticalDragUpdate = onThreeFingerVerticalDragUpdate;
       }),
     };
+    // Custom v4: no double-tap gesture in touch mode at all. The
+    // DoubleTapGestureRecognizer is what made every single tap wait out
+    // the ~300ms double-tap window; without it onTap fires immediately.
+    // In mouse mode it stays registered, with its double-left-click.
+    if (!handleTouch) {
+      gestures[DoubleTapGestureRecognizer] =
+          GestureRecognizerFactoryWithHandlers<DoubleTapGestureRecognizer>(
+              () => DoubleTapGestureRecognizer(), (instance) {
+        instance
+          ..onDoubleTapDown = onDoubleTapDown
+          ..onDoubleTap = onDoubleTap;
+      });
+    }
+    return gestures;
   }
 }
 

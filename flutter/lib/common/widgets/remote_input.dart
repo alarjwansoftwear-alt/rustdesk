@@ -724,7 +724,8 @@ class _RawTouchGestureDetectorRegionState
         // Custom v4: hold still ~400ms = right click (was the 500ms
         // default). Moving beyond the built-in slop before the timer
         // fires cancels the long-press and the drag takes over.
-        instance.duration = const Duration(milliseconds: 400);
+        // (Flutter 3.24: the property is `deadline`, not `duration`.)
+        instance.deadline = const Duration(milliseconds: 400);
         instance
           ..onLongPressDown = onLongPressDown
           ..onLongPressUp = onLongPressUp

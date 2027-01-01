@@ -118,6 +118,9 @@ class _RawTouchGestureDetectorRegionState
   bool _v3LongPressActive = false;
   bool _v3LongPressInTopStrip = false;
   bool _v3TitleDragActive = false;
+  // Last total offset of the long-press drag, for incremental deltas
+  // (LongPressMoveUpdateDetails has offsetFromOrigin, not delta).
+  Offset _v3LongPressLastOffset = Offset.zero;
   // Two-finger drag state (touch mode): left-button drag on the remote.
   bool _v3TwoFingerDragActive = false;
 
@@ -301,6 +304,7 @@ class _RawTouchGestureDetectorRegionState
       _v3LongPressInTopStrip = _isInTopStrip(d.localPosition);
       _v3TitleDragActive = false;
       _v3LongPressScrollIntegral = 0;
+      _v3LongPressLastOffset = Offset.zero;
       if (ffiModel.isPeerMobile) {
         await ffi.cursorModel
             .move(_cacheLongPressPosition.dx, _cacheLongPressPosition.dy);
@@ -364,6 +368,10 @@ class _RawTouchGestureDetectorRegionState
       if (!ffi.cursorModel.isInRemoteRect(d.localPosition)) {
         return;
       }
+      // LongPressMoveUpdateDetails has no delta; derive the incremental
+      // delta from the total offset from the long-press origin.
+      final delta = d.offsetFromOrigin - _v3LongPressLastOffset;
+      _v3LongPressLastOffset = d.offsetFromOrigin;
       if (_v3LongPressInTopStrip) {
         if (!_v3TitleDragActive) {
           final isMoved = await ffi.cursorModel.move(
@@ -374,9 +382,9 @@ class _RawTouchGestureDetectorRegionState
           await inputModel.sendMouse('down', MouseButtons.left);
           _v3TitleDragActive = true;
         }
-        await ffi.cursorModel.updatePan(d.delta, d.localPosition, handleTouch);
+        await ffi.cursorModel.updatePan(delta, d.localPosition, handleTouch);
       } else {
-        _v3LongPressScrollIntegral += d.delta.dy / _v3ScrollPxPerNotch;
+        _v3LongPressScrollIntegral += delta.dy / _v3ScrollPxPerNotch;
         if (_v3LongPressScrollIntegral > 1) {
           await inputModel.scroll(1);
           _v3LongPressScrollIntegral = 0;

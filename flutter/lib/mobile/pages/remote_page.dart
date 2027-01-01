@@ -5,7 +5,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/consts.dart';
-import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse_widgets.dart';
 import 'package:flutter_hbb/mobile/widgets/gesture_help.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
@@ -440,6 +439,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   void openKeyboard() {
+    // Custom v3: in touch mode the keyboard button opens the native
+    // Windows on-screen keyboard on the remote (Win+Ctrl+O) instead of
+    // the local soft keyboard. The client cannot detect a dialog box,
+    // so the button itself is the trigger.
+    if (gFFI.ffiModel.touchMode) {
+      _openWindowsOnScreenKeyboard();
+      return;
+    }
     final allowWaylandKeyboard =
         mainGetPeerBoolOptionSync(widget.id, kPeerOptionAllowWaylandKeyboard);
     if (shouldShowWaylandKeyboardPrompt(
@@ -459,6 +466,18 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       return;
     }
     _openKeyboardUnlocked();
+  }
+
+  // Win+Ctrl+O toggles the Windows on-screen keyboard. `command` is the
+  // Win/Super modifier on the peer (same pattern as sendPrompt).
+  void _openWindowsOnScreenKeyboard() {
+    final oldCommand = inputModel.command;
+    final oldCtrl = inputModel.ctrl;
+    inputModel.command = true;
+    inputModel.ctrl = true;
+    inputModel.inputKey('o');
+    inputModel.command = oldCommand;
+    inputModel.ctrl = oldCtrl;
   }
 
   void _openKeyboardUnlocked() {
@@ -711,12 +730,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool get showCursorPaint =>
       !gFFI.ffiModel.isPeerAndroid &&
       !gFFI.canvasModel.cursorEmbedded &&
-      !gFFI.inputModel.relativeMouseMode.value;
+      !gFFI.inputModel.relativeMouseMode.value &&
+      // Custom v3: no cursor at all in touch mode.
+      !gFFI.ffiModel.touchMode;
 
   // The key bar sits above the canvas, outside its gesture region: a touch on the bar must not
   // also reach the canvas recognizers, which would send it to the remote as a mouse event.
-  // The cursor and the touch-mode virtual mouse stay above the bar, as they were inside the canvas
-  // stack. The mouse-mode virtual mouse stays inside the region: see getBodyForMobile.
+  // The cursor stays above the bar, as it was inside the canvas stack.
+  // Custom v3: no virtual mouse in touch mode at all (no FloatingMouse).
+  // The mouse-mode virtual mouse stays inside the region: see getBodyForMobile.
   Widget withKeyHelpTools(Widget body) => Stack(children: [
         Positioned.fill(child: body),
         Obx(() {
@@ -728,10 +750,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
               showGestureHelp: _showGestureHelp);
         }),
         if (showCursorPaint) CursorPaint(widget.id),
-        if (gFFI.ffiModel.touchMode)
-          FloatingMouse(
-            ffi: gFFI,
-          ),
       ]);
 
   Widget getBodyForMobile() {

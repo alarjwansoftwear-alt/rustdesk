@@ -76,11 +76,14 @@ class RawTouchGestureDetectorRegion extends StatefulWidget {
       _RawTouchGestureDetectorRegionState();
 }
 
-/// touchMode only:
-///   LongPress -> right click
-///   OneFingerPan -> start/end -> left down start/end
-///   onDoubleTapDown -> move to
-///   onLongPressDown => move to
+/// touchMode only (Custom v3: no cursor at all, taps/drags map directly):
+///   Tap -> left click (sent by onTap, after the double-tap window)
+///   DoubleTap -> right click, except in the top strip -> double left click
+///   OneFingerPan -> scroll (drag deltas as wheel notches, flick = fast scroll)
+///   LongPress+drag -> scroll, except from the top strip -> left drag
+///   TwoFingerDrag (scale ~ 1) -> left drag; pinch still zooms the canvas
+///   onDoubleTapDown -> move to (position sync only, no visible cursor)
+///   onLongPressDown => cache position only
 ///
 /// mouseMode only:
 ///   DoubleFiner -> right click
@@ -88,13 +91,8 @@ class RawTouchGestureDetectorRegion extends StatefulWidget {
 class _RawTouchGestureDetectorRegionState
     extends State<RawTouchGestureDetectorRegion> {
   Offset _cacheLongPressPosition = Offset(0, 0);
-  // Timestamp of the last long press event.
-  int _cacheLongPressPositionTs = 0;
   double _mouseScrollIntegral = 0; // mouse scroll speed controller
   double _scale = 1;
-
-  // Workaround tap down event when two fingers are used to scale(mobile)
-  TapDownDetails? _lastTapDownDetails;
 
   PointerDeviceKind? lastDeviceKind;
 
@@ -104,6 +102,24 @@ class _RawTouchGestureDetectorRegionState
   bool _touchModePanStarted = false;
   bool _holdDragPressed = false;
   Offset _doubleFinerTapPosition = Offset.zero;
+
+  // Custom v3 (touch mode without cursor): no cursor is shown or moved
+  // visibly; taps and drags map directly to remote clicks and scroll.
+  // The "title bar" is the top 32 remote pixels of the screen.
+  static const double _v3TopStripRemotePx = 32;
+  // One wheel notch per this many pixels of one-finger drag (tunable).
+  static const double _v3ScrollPxPerNotch = 20;
+  // Position of the last single tap, for the deferred left click in onTap.
+  Offset? _v3TapPosition;
+  // Accumulated drag distance (px) not yet sent as wheel notches.
+  double _v3ScrollIntegral = 0;
+  double _v3LongPressScrollIntegral = 0;
+  // Long-press drag state (touch mode, non-peer-mobile).
+  bool _v3LongPressActive = false;
+  bool _v3LongPressInTopStrip = false;
+  bool _v3TitleDragActive = false;
+  // Two-finger drag state (touch mode): left-button drag on the remote.
+  bool _v3TwoFingerDragActive = false;
 
   // For mouse mode, we need to block the events when the cursor is in a blocked area.
   // So we need to cache the last tap down position.
@@ -138,6 +154,17 @@ class _RawTouchGestureDetectorRegionState
             _lastTapDownPositionForMouseMode!.dy);
   }
 
+  // Custom v3: the client sees pixels only, so the "title bar" is defined
+  // as the top 32 remote pixels of the screen. Uses the same local ->
+  // remote mapping as CursorModel.move.
+  bool _isInTopStrip(Offset localPosition) {
+    final remotePos = ffi.cursorModel.getRemotePosInRect(localPosition);
+    if (remotePos == null) return false;
+    final rect = ffiModel.rect;
+    if (rect == null) return false;
+    return remotePos.dy - rect.top < _v3TopStripRemotePx;
+  }
+
   onTapDown(TapDownDetails d) async {
     lastDeviceKind = d.kind;
     _lastTapDownGlobalPosition = d.globalPosition;
@@ -147,15 +174,14 @@ class _RawTouchGestureDetectorRegionState
     if (handleTouch) {
       _lastPosOfDoubleTapDown = d.localPosition;
       // Desktop or mobile "Touch mode"
-      _lastTapDownDetails = d;
+      // Custom v3: position for the deferred left click in onTap.
+      _v3TapPosition = d.localPosition;
     } else {
       _lastTapDownPositionForMouseMode = d.localPosition;
     }
   }
 
   onTapUp(TapUpDetails d) async {
-    final TapDownDetails? lastTapDownDetails = _lastTapDownDetails;
-    _lastTapDownDetails = null;
     if (isNotTouchBasedDevice()) {
       return;
     }
@@ -164,14 +190,12 @@ class _RawTouchGestureDetectorRegionState
       return;
     }
     if (handleTouch) {
-      final isMoved =
-          await ffi.cursorModel.move(d.localPosition.dx, d.localPosition.dy);
-      if (isMoved) {
-        // If pan already handled 'down', don't send it again.
-        if (lastTapDownDetails != null && !_touchModePanStarted) {
-          await inputModel.tapDown(MouseButtons.left);
-        }
-        await inputModel.tapUp(MouseButtons.left);
+      // Custom v3: sync the remote cursor position only. The click itself
+      // is sent by onTap, after the double-tap window, so a double-tap
+      // does not also produce a left click. No visible cursor is drawn
+      // in touch mode (FloatingMouse/CursorPaint are hidden).
+      if (!_touchModePanStarted) {
+        await ffi.cursorModel.move(d.localPosition.dx, d.localPosition.dy);
       }
     }
   }
@@ -185,8 +209,23 @@ class _RawTouchGestureDetectorRegionState
     if (lastPos != null && inputModel.shouldIgnoreTouchTap(lastPos)) {
       return;
     }
+    if (handleTouch) {
+      // Custom v3: single tap = left click. onTap fires after the
+      // double-tap window, so a double-tap reaches onDoubleTap instead
+      // (right click) and never produces this left click.
+      final pos = _v3TapPosition;
+      _v3TapPosition = null;
+      if (pos != null && !_touchModePanStarted) {
+        final isMoved = await ffi.cursorModel.move(pos.dx, pos.dy);
+        if (isMoved) {
+          await inputModel.tap(MouseButtons.left);
+        }
+      }
+      return;
+    }
     if (!handleTouch) {
-      // Cannot use `_lastTapDownDetails` because Flutter calls `onTapUp` before `onTap`, clearing the cached details.
+      // Cannot use the tap-down details because Flutter calls `onTapUp`
+      // before `onTap`, clearing the cached details.
       // Using `_lastTapDownPositionForMouseMode` instead.
       if (shouldBlockMouseModeEvent()) {
         return;
@@ -203,6 +242,9 @@ class _RawTouchGestureDetectorRegionState
     }
     if (handleTouch) {
       _lastPosOfDoubleTapDown = d.localPosition;
+      // Custom v3: the double-tap owns this gesture now; cancel any
+      // pending single-tap click.
+      _v3TapPosition = null;
       await ffi.cursorModel.move(d.localPosition.dx, d.localPosition.dy);
     } else {
       _lastTapDownPositionForMouseMode = d.localPosition;
@@ -226,6 +268,18 @@ class _RawTouchGestureDetectorRegionState
         return;
       }
     }
+    if (handleTouch) {
+      // Custom v3: double-tap = right click, except on the window title
+      // bar (top 32 remote pixels) where it is a double left click,
+      // which maximizes/restores the window.
+      if (_isInTopStrip(_lastPosOfDoubleTapDown)) {
+        await inputModel.tap(MouseButtons.left);
+        await inputModel.tap(MouseButtons.left);
+      } else {
+        await inputModel.tap(MouseButtons.right);
+      }
+      return;
+    }
     await inputModel.tap(MouseButtons.left);
     await inputModel.tap(MouseButtons.left);
   }
@@ -241,7 +295,12 @@ class _RawTouchGestureDetectorRegionState
       if (!ffi.cursorModel.isInRemoteRect(d.localPosition)) {
         return;
       }
-      _cacheLongPressPositionTs = DateTime.now().millisecondsSinceEpoch;
+      // Custom v3: record the drag mode for the coming long-press drag.
+      // No cursor move and no click here; the drag itself decides.
+      _v3LongPressActive = true;
+      _v3LongPressInTopStrip = _isInTopStrip(d.localPosition);
+      _v3TitleDragActive = false;
+      _v3LongPressScrollIntegral = 0;
       if (ffiModel.isPeerMobile) {
         await ffi.cursorModel
             .move(_cacheLongPressPosition.dx, _cacheLongPressPosition.dy);
@@ -257,7 +316,14 @@ class _RawTouchGestureDetectorRegionState
       return;
     }
     if (handleTouch) {
-      await inputModel.tapUp(MouseButtons.left);
+      // Custom v3: release the left button only if one was actually held:
+      // the peer-mobile long-press (upstream) or a title-bar drag.
+      // A plain long-press or a scroll drag held no button.
+      if (ffiModel.isPeerMobile || _v3TitleDragActive) {
+        _v3TitleDragActive = false;
+        await inputModel.tapUp(MouseButtons.left);
+      }
+      _v3LongPressActive = false;
     }
   }
 
@@ -268,11 +334,10 @@ class _RawTouchGestureDetectorRegionState
     }
     if (!ffi.ffiModel.isPeerMobile) {
       if (handleTouch) {
-        final isMoved = await ffi.cursorModel
-            .move(_cacheLongPressPosition.dx, _cacheLongPressPosition.dy);
-        if (!isMoved) {
-          return;
-        }
+        // Custom v3: a plain long-press does nothing in touch mode.
+        // Long-press + drag scrolls (or drags the window from the title
+        // bar); the right click is the double-tap now.
+        return;
       } else {
         if (shouldBlockMouseModeEvent()) {
           return;
@@ -287,7 +352,42 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onLongPressMoveUpdate(LongPressMoveUpdateDetails d) async {
-    if (!ffiModel.isPeerMobile || isNotTouchBasedDevice()) {
+    if (isNotTouchBasedDevice()) {
+      return;
+    }
+    if (handleTouch && !ffiModel.isPeerMobile) {
+      // Custom v3: long-press + drag. From the title bar it drags the
+      // window (left-button drag); anywhere else it scrolls the page.
+      if (!_v3LongPressActive) {
+        return;
+      }
+      if (!ffi.cursorModel.isInRemoteRect(d.localPosition)) {
+        return;
+      }
+      if (_v3LongPressInTopStrip) {
+        if (!_v3TitleDragActive) {
+          final isMoved = await ffi.cursorModel.move(
+              _cacheLongPressPosition.dx, _cacheLongPressPosition.dy);
+          if (!isMoved) {
+            return;
+          }
+          await inputModel.sendMouse('down', MouseButtons.left);
+          _v3TitleDragActive = true;
+        }
+        await ffi.cursorModel.updatePan(d.delta, d.localPosition, handleTouch);
+      } else {
+        _v3LongPressScrollIntegral += d.delta.dy / _v3ScrollPxPerNotch;
+        if (_v3LongPressScrollIntegral > 1) {
+          await inputModel.scroll(1);
+          _v3LongPressScrollIntegral = 0;
+        } else if (_v3LongPressScrollIntegral < -1) {
+          await inputModel.scroll(-1);
+          _v3LongPressScrollIntegral = 0;
+        }
+      }
+      return;
+    }
+    if (!ffiModel.isPeerMobile) {
       return;
     }
     if (handleTouch) {
@@ -355,17 +455,14 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onOneFingerPanStart(BuildContext context, DragStartDetails d) async {
-    final TapDownDetails? lastTapDownDetails = _lastTapDownDetails;
-    _lastTapDownDetails = null;
     lastDeviceKind = d.kind ?? lastDeviceKind;
     if (isNotTouchBasedDevice()) {
       return;
     }
     if (handleTouch) {
-      if (lastTapDownDetails != null) {
-        await ffi.cursorModel.move(lastTapDownDetails.localPosition.dx,
-            lastTapDownDetails.localPosition.dy);
-      }
+      // Custom v3: one-finger drag scrolls the page. No cursor move and
+      // no left button down; a tap that turns into a pan must not click.
+      _v3TapPosition = null;
       if (ffi.cursorModel.shouldBlock(d.localPosition.dx, d.localPosition.dy)) {
         return;
       }
@@ -374,25 +471,10 @@ class _RawTouchGestureDetectorRegionState
       }
 
       _touchModePanStarted = true;
+      _v3ScrollIntegral = 0;
       if (isDesktop || isWebDesktop) {
         ffi.cursorModel.trySetRemoteWindowCoords();
       }
-
-      // Workaround for the issue that the first pan event is sent a long time after the start event.
-      // If the time interval between the start event and the first pan event is less than 500ms,
-      // we consider to use the long press position as the start position.
-      //
-      // TODO: We should find a better way to send the first pan event as soon as possible.
-      if (DateTime.now().millisecondsSinceEpoch - _cacheLongPressPositionTs <
-          500) {
-        await ffi.cursorModel
-            .move(_cacheLongPressPosition.dx, _cacheLongPressPosition.dy);
-      }
-      // In relative mouse mode, skip mouse down - only send movement via sendMobileRelativeMouseMove
-      if (!inputModel.relativeMouseMode.value) {
-        await inputModel.sendMouse('down', MouseButtons.left);
-      }
-      await ffi.cursorModel.move(d.localPosition.dx, d.localPosition.dy);
     } else {
       final offset = ffi.cursorModel.offset;
       final cursorX = offset.dx;
@@ -416,6 +498,19 @@ class _RawTouchGestureDetectorRegionState
     if (handleTouch && !_touchModePanStarted) {
       return;
     }
+    if (handleTouch) {
+      // Custom v3: one-finger drag scrolls the page. Dragging down pulls
+      // the content down (wheel y > 0 = scroll up), like native touch.
+      _v3ScrollIntegral += d.delta.dy / _v3ScrollPxPerNotch;
+      if (_v3ScrollIntegral > 1) {
+        await inputModel.scroll(1);
+        _v3ScrollIntegral = 0;
+      } else if (_v3ScrollIntegral < -1) {
+        await inputModel.scroll(-1);
+        _v3ScrollIntegral = 0;
+      }
+      return;
+    }
     // In relative mouse mode, send delta directly without position tracking.
     if (inputModel.relativeMouseMode.value) {
       await inputModel.sendMobileRelativeMouseMove(d.delta.dx, d.delta.dy);
@@ -433,9 +528,15 @@ class _RawTouchGestureDetectorRegionState
       ffi.cursorModel.clearRemoteWindowCoords();
     }
     if (handleTouch) {
-      // In relative mouse mode, skip mouse up - matches the skipped mouse down in onOneFingerPanStart
-      if (!inputModel.relativeMouseMode.value) {
-        await inputModel.sendMouse('up', MouseButtons.left);
+      // Custom v3: no left button was held, so no mouse up. A fast flick
+      // keeps scrolling: extra wheel notches from the release velocity.
+      final vy = d.velocity.pixelsPerSecond.dy;
+      if (vy.abs() > 800) {
+        final extra = (vy.abs() ~/ 500).clamp(0, 15);
+        final dir = vy > 0 ? 1 : -1;
+        for (var i = 0; i < extra; i++) {
+          await inputModel.scroll(dir);
+        }
       }
     }
   }
@@ -446,11 +547,16 @@ class _RawTouchGestureDetectorRegionState
   // double-click problem on iPad with magic mouse.
   onOneFingerPanCancel() {
     _touchModePanStarted = false;
+    // Custom v3: a cancelled pan must not click later.
+    _v3TapPosition = null;
   }
 
   // scale + pan event
   onTwoFingerScaleStart(ScaleStartDetails d) {
-    _lastTapDownDetails = null;
+    // Custom v3: a two-finger gesture owns the touch now; cancel any
+    // pending single-tap click and any two-finger drag.
+    _v3TapPosition = null;
+    _v3TwoFingerDragActive = false;
     if (isNotTouchBasedDevice()) {
       return;
     }
@@ -490,6 +596,31 @@ class _RawTouchGestureDetectorRegionState
       }
     } else {
       // mobile
+      if (handleTouch) {
+        // Custom v3: a two-finger drag (fingers moving together, scale
+        // ~ 1) is a left-button drag on the remote; a real pinch still
+        // zooms/pans the canvas as before.
+        if (_v3TwoFingerDragActive) {
+          if ((d.scale - 1.0).abs() >= 0.1) {
+            // Turned into a pinch: release the button, fall through to zoom.
+            _v3TwoFingerDragActive = false;
+            await inputModel.sendMouse('up', MouseButtons.left);
+          } else {
+            await ffi.cursorModel
+                .updatePan(d.focalPointDelta, d.focalPoint, handleTouch);
+            return;
+          }
+        } else if ((d.scale - 1.0).abs() < 0.1 &&
+            d.focalPointDelta.distance > 2) {
+          final isMoved = await ffi.cursorModel
+              .move(d.focalPoint.dx, d.focalPoint.dy);
+          if (isMoved) {
+            await inputModel.sendMouse('down', MouseButtons.left);
+            _v3TwoFingerDragActive = true;
+          }
+          return;
+        }
+      }
       ffi.canvasModel.updateScale(d.scale / _scale, d.focalPoint);
       _scale = d.scale;
       ffi.canvasModel.panX(d.focalPointDelta.dx);
@@ -498,6 +629,9 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onTwoFingerScaleEnd(ScaleEndDetails d) async {
+    // Custom v3: any two-finger drag ends here (the left-up below
+    // already covers its release).
+    _v3TwoFingerDragActive = false;
     if (isNotTouchBasedDevice()) {
       return;
     }
